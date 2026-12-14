@@ -163,7 +163,52 @@ else
     echo "ok   magbad (rejected, data not logged)"
 fi
 
+# USB transport (docs/PROTOCOL.md section 12): the same jobs over SCSI /
+# Bulk-Only Transport to tests/mock_xid8300_usb.py through a Unix socket.
+# The socket path is relative: AF_UNIX paths are limited to ~100 bytes.
+run_usb_case() {
+    name=$1 pages=$2 opts=$3 dflag=$4 mockflags=$5 expect=${6:-0}
+    dir=$OUT/$name
+    sock=tests/out/$name.sock
+    mkdir -p "$dir"
+
+    ./tests/mkraster $dflag "$dir/in.ras" "$pages"
+    PPD="$OUT/xid8300.ppd" ./rastertoxid8300 1 tester "Test $name" 1 "$opts" "$dir/in.ras" \
+        > "$dir/job.xid" 2> "$dir/filter.log"
+
+    python3 -I "$ROOT/tests/mock_xid8300_usb.py" --socket "$sock" --out "$dir" $mockflags \
+        > "$dir/mock.log" 2>&1 &
+    MOCK=$!
+    sleep 1
+
+    if env DEVICE_URI="xid8300usb://Matica/XID8300?serial=0000000001" XID8300_USB_TEST_SOCKET="$sock" \
+       XID_TEST_IC_LOG="$dir/ic.log" XID_TEST_IC_EXIT=0 XID8300_IC_CONTACT="$ROOT/tests/ic_encoder.sh" \
+       XID8300_IC_CONTACTLESS="$ROOT/tests/ic_encoder.sh" \
+       ./xid8300 1 tester "Test $name" 1 "" "$dir/job.xid" 2> "$dir/backend.log"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    if [ "$rc" = "$expect" ]; then
+        echo "ok   $name (backend exit $rc)"
+    else
+        echo "FAIL $name (backend exit $rc, expected $expect)"; FAIL=1
+    fi
+    kill $MOCK 2>/dev/null || true
+    wait $MOCK 2>/dev/null || true
+}
+
+run_usb_case usb_simplex  L   ""                       ""   ""
+run_usb_case usb_duplex   LL  ""                       -d   ""
+run_usb_case usb_uv       LU  "FrontPanels=YMCKUV"     ""   ""
+run_usb_case usb_busy     L   ""                       ""   --busy
+run_usb_case usb_asleep   L   ""                       ""   --asleep
+run_usb_case usb_settings L   "YMCLevel=2 KLevel=-1 KPrintMode=Fine BackCooling=Disable LaminateMode=PassThrough" "" ""
+run_usb_case usb_ic       L   "ic-contactless=hex:00A40400 ic-contact=hello-chip" "" ""
+run_usb_case usb_mag      L   "mag-track2=1234567890"  ""   ""   1
+
 python3 -I "$ROOT/tests/verify.py" "$OUT" || FAIL=1
+python3 -I "$ROOT/tests/verify_usb.py" "$OUT" || FAIL=1
 
 if [ $FAIL -ne 0 ]; then
     echo "Some tests FAILED - see $OUT"

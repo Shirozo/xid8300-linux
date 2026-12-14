@@ -1,7 +1,11 @@
 #!/bin/sh
-# xid8300-setup - create a CUPS queue for a Matica XID8300 or XID8100 on the network.
+# xid8300-setup - create a CUPS queue for a Matica XID8300 or XID8100.
 #
 #   sudo xid8300-setup [--model XID8100|XID8300] [--id-card] PRINTER_IP [QUEUE_NAME]
+#   sudo xid8300-setup [--model XID8100|XID8300] [--id-card] --usb [--serial SN] [QUEUE_NAME]
+#
+# --usb uses the printer connected by USB cable, found automatically.  With
+# several printers connected, --serial picks one by its USB serial number.
 #
 # --id-card makes portrait cards printed on both sides the default, like the
 # Windows settings Orientation: Portrait + Print on both sides.
@@ -13,10 +17,14 @@ set -e
 
 model=XID8300
 idcard=
+usb=
+serial=
 while [ $# -gt 0 ]; do
     case $1 in
         --model)   model=$(echo "$2" | tr '[:lower:]' '[:upper:]'); shift 2 ;;
         --id-card) idcard=1; shift ;;
+        --usb)     usb=1; shift ;;
+        --serial)  usb=1; serial=$2; shift 2 ;;
         *)         break ;;
     esac
 done
@@ -26,25 +34,60 @@ case $model in
     *) echo "xid8300-setup: --model must be XID8300 or XID8100" >&2; exit 1 ;;
 esac
 
-ip=$1
-queue=${2:-$model}
-ppd=/usr/share/cups/model/$(echo "$model" | tr '[:upper:]' '[:lower:]').ppd
-
-if [ -z "$ip" ]; then
+usage() {
     echo "Usage: sudo xid8300-setup [--model XID8100|XID8300] [--id-card] PRINTER_IP [QUEUE_NAME]" >&2
+    echo "       sudo xid8300-setup [--model XID8100|XID8300] [--id-card] --usb [--serial SN] [QUEUE_NAME]" >&2
     exit 1
-fi
+}
 
 if [ "$(id -u)" != 0 ]; then
     echo "xid8300-setup: run with sudo" >&2
     exit 1
 fi
 
+ppd=/usr/share/cups/model/$(echo "$model" | tr '[:upper:]' '[:lower:]').ppd
+
+if [ -n "$usb" ]; then
+    queue=${1:-$model}
+
+    serverbin=$(cups-config --serverbin 2>/dev/null || echo /usr/lib/cups)
+    backend=$serverbin/backend/xid8300usb
+    [ -x "$backend" ] || backend=/usr/lib/cups/backend/xid8300usb
+    if [ ! -x "$backend" ]; then
+        echo "xid8300-setup: USB backend $backend not found (was the driver built with libusb?)" >&2
+        exit 1
+    fi
+
+    # The backend lists printers when run without arguments.
+    found=$("$backend" | sed -n 's/^direct \(xid8300usb:[^ ]*\) .*/\1/p')
+    [ -n "$serial" ] && found=$(printf '%s\n' "$found" | grep "serial=$serial&" || true)
+    count=$(printf '%s\n' "$found" | grep -c . || true)
+
+    if [ "$count" = 0 ]; then
+        echo "xid8300-setup: no Matica card printer found on USB${serial:+ with serial $serial}." >&2
+        echo "  Check that it is switched on and connected (lsusb should show 04f1:405f)." >&2
+        exit 1
+    fi
+    if [ "$count" -gt 1 ]; then
+        echo "xid8300-setup: several printers found; using the first. Pick another with --serial" >&2
+        echo "  or create the queue by hand with one of these URIs:" >&2
+        printf '    %s\n' $found >&2
+    fi
+    uri=$(printf '%s\n' "$found" | head -n 1)
+    where="USB"
+else
+    ip=$1
+    queue=${2:-$model}
+    [ -n "$ip" ] || usage
+    uri="xid8300://$ip"
+    where=$ip
+fi
+
 # -P (PPD path) works without cups-driverd, which minimal installs lack.
 # print-scaling=fill: CUPS scales documents to the full print area (bleed),
 # like the Windows driver; otherwise a card-size PDF keeps a white border.
-if ! out=$(lpadmin -p "$queue" -E -v "xid8300://$ip" -P "$ppd" \
-                   -D "Matica $model" -L "$ip" -o print-scaling-default=fill 2>&1); then
+if ! out=$(lpadmin -p "$queue" -E -v "$uri" -P "$ppd" \
+                   -D "Matica $model" -L "$where" -o print-scaling-default=fill 2>&1); then
     echo "$out" >&2
     echo "xid8300-setup: lpadmin failed - is cups running? (systemctl status cups)" >&2
     exit 1
@@ -57,5 +100,5 @@ fi
 cupsenable "$queue"
 cupsaccept "$queue"
 
-echo "Queue $queue (Matica $model) created for xid8300://$ip"
+echo "Queue $queue (Matica $model) created for $uri"
 echo "Test cards: /usr/share/printer-driver-xid8300/testcards  (see TESTING.md there)"

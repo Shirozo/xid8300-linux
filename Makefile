@@ -7,6 +7,14 @@ CFLAGS    += $(shell cups-config --cflags 2>/dev/null)
 CUPSLIBS  := $(shell cups-config --libs 2>/dev/null || echo -lcups)
 IMAGELIBS := $(shell cups-config --image --libs 2>/dev/null || echo -lcupsimage -lcups)
 
+# USB support needs libusb-1.0 (libusb-1.0-0-dev).  Without it the backend is
+# built network-only; "make USB=no" forces that.
+USB       ?= $(shell pkg-config --exists libusb-1.0 2>/dev/null && echo yes || echo no)
+ifeq ($(USB),yes)
+USBFLAGS  := -DHAVE_LIBUSB $(shell pkg-config --cflags libusb-1.0)
+USBLIBS   := $(shell pkg-config --libs libusb-1.0)
+endif
+
 SERVERBIN ?= $(shell cups-config --serverbin 2>/dev/null || echo /usr/lib/cups)
 DATADIR   ?= $(shell cups-config --datadir 2>/dev/null || echo /usr/share/cups)
 DESTDIR   ?=
@@ -16,8 +24,9 @@ all: rastertoxid8300 xid8300 ppd/xid8100.ppd
 rastertoxid8300: src/rastertoxid8300.c src/xid8300.h src/xid8300_areas.h
 	$(CC) $(CFLAGS) -o $@ src/rastertoxid8300.c $(IMAGELIBS) -lm
 
-xid8300: src/xid8300.c src/xid8300.h
-	$(CC) $(CFLAGS) -DXID8300_LIBDIR='"$(SERVERBIN)/xid8300"' -o $@ src/xid8300.c $(CUPSLIBS)
+xid8300: src/xid8300.c src/xid8300_usb.c src/xid8300.h src/xid8300_usb.h
+	$(CC) $(CFLAGS) $(USBFLAGS) -DXID8300_LIBDIR='"$(SERVERBIN)/xid8300"' -o $@ \
+	    src/xid8300.c src/xid8300_usb.c $(CUPSLIBS) $(USBLIBS)
 
 # The XID8100 is printed with the XID8300 Windows driver (same protocol), so
 # its PPD is the XID8300 one with the model names changed.
@@ -41,6 +50,9 @@ install: all
 	install -d $(DESTDIR)$(SERVERBIN)/filter $(DESTDIR)$(SERVERBIN)/backend
 	install -m 0755 rastertoxid8300 $(DESTDIR)$(SERVERBIN)/filter/
 	install -m 0755 xid8300 $(DESTDIR)$(SERVERBIN)/backend/
+	# Same program for USB.  Mode 0700 makes cupsd run it as root, which it
+	# needs to open the USB device (like CUPS's own usb backend).
+	install -m 0700 xid8300 $(DESTDIR)$(SERVERBIN)/backend/xid8300usb
 	install -d $(DESTDIR)$(SERVERBIN)/xid8300
 	install -m 0644 examples/ic-encoder-example.sh $(DESTDIR)$(SERVERBIN)/xid8300/
 	install -d $(DESTDIR)$(DATADIR)/model

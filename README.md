@@ -1,7 +1,7 @@
 # Linux driver for Matica XID8300 / XID8100 card printers (experimental)
 
-A CUPS filter, network backend and PPDs for the Matica XID8300 and XID8100 retransfer card printers over
-TCP/IP, written from the printer's protocol and file formats ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)).
+A CUPS filter, backends and PPDs for the Matica XID8300 and XID8100 retransfer card printers over
+TCP/IP or a USB cable, written from the printer's protocol and file formats ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)).
 The protocol was reverse engineered with [REA](https://github.com/morluto/rea) and
 [Claude Code](https://claude.com/claude-code); see [How it was made](#how-it-was-made).
 
@@ -13,7 +13,8 @@ The protocol was reverse engineered with [REA](https://github.com/morluto/rea) a
 | Piece | File | Role |
 |---|---|---|
 | Filter | `src/rastertoxid8300.c` | CUPS raster → the printer's spool records (job header, Y/M/C/K/UV planes, settings) |
-| Backend | `src/xid8300.c` | spool records → printer TCP protocol on port 50710 |
+| Backend | `src/xid8300.c` | spool records → printer TCP protocol on port 50710 (`xid8300://`) |
+| USB | `src/xid8300_usb.c` | the same card flow as SCSI commands over USB (`xid8300usb://`) |
 | PPDs | `ppd/xid8300.ppd` (+ generated `xid8100.ppd`) | card size, options, `*cupsFilter2` hook |
 | Tools | `packaging/xid8300-setup`, `packaging/xid8300-import` | create a printer; import the optional colour table |
 | Tests | `tests/` | raster generator, mock printer, end-to-end checks |
@@ -23,6 +24,7 @@ The protocol was reverse engineered with [REA](https://github.com/morluto/rea) a
 ```sh
 sudo apt install ./printer-driver-xid8300_*_amd64.deb
 sudo xid8300-setup --model XID8100 192.168.1.50        # or --model XID8300; add --id-card for portrait, two-sided
+sudo xid8300-setup --model XID8100 --usb               # printer connected by USB cable instead
 ```
 
 Then follow `/usr/share/printer-driver-xid8300/testcards/TESTING.md`.
@@ -31,7 +33,7 @@ To build the package (any machine with Docker, from the project root):
 
 ```sh
 docker run --rm --platform linux/amd64 -v "$PWD":/src:ro -v "$PWD/dist":/out -e OUT=/out ubuntu:22.04 sh -c \
-  'apt-get update && apt-get install -y build-essential libcups2-dev libcupsimage2-dev dpkg-dev python3 &&
+  'apt-get update && apt-get install -y build-essential libcups2-dev libcupsimage2-dev libusb-1.0-0-dev pkg-config dpkg-dev python3 &&
    sh /src/packaging/build-deb.sh'
 ```
 
@@ -48,11 +50,13 @@ lp -d XID8100 -o ColorCorrection=LUT card.pdf
 
 ## Build and install from source (Linux)
 
-You need the CUPS development headers (`libcups2-dev` on Debian/Ubuntu, `cups-devel` on Fedora).
+You need the CUPS development headers (`libcups2-dev` on Debian/Ubuntu, `cups-devel` on Fedora) and, for
+USB, libusb (`libusb-1.0-0-dev` and `pkg-config`; `libusbx-devel` on Fedora). Without libusb the backend is
+built network-only.
 
 ```sh
 make
-sudo make install           # filter, backend, PPDs, xid8300-setup, xid8300-import
+sudo make install           # filter, backends, PPDs, xid8300-setup, xid8300-import
 sudo systemctl restart cups
 sudo lpadmin -p XID8300 -E -v xid8300://192.168.1.50 -m xid8300.ppd
 ```
@@ -100,23 +104,29 @@ Windows driver's message table.
 
 ## USB
 
-This driver works **only over the network** (TCP/IP, port 50710).
-- If the printer has an Ethernet (LAN) port, use it. A direct cable between the computer and the printer also
-  works if both have IP addresses in the same range.
-- **Do not create a queue with a `usb://` address for this driver.** CUPS's USB backend would send the
-  driver's internal data straight to the printer, which can't use it.
+Connect the printer with a USB cable and create the queue; the printer is found automatically:
 
-Why USB is missing: the Windows driver package you have contains only the network part ("XID8300N Port"). The
-rendering DLL refers to a separate USB part ("XID8300U Port", addressed by a SCSI ID), but that part isn't in
-the package, so nothing is known about the USB protocol. docs/PROTOCOL.md §9 has the evidence. The printer most
-likely does not appear on Linux as an ordinary USB printer.
+```sh
+sudo xid8300-setup --model XID8100 --usb
+lpinfo -v | grep xid8300usb        # shows the URI, e.g. xid8300usb://Matica/XID8300?serial=0000000001&port=1-8.1
+```
 
-To make USB support possible later, collect, with the printer connected by USB and switched on:
-- `lsusb` before and after plugging it in, to find its line (`ID vvvv:pppp`);
-- `sudo lsusb -v -d vvvv:pppp`;
-- `sudo dmesg | tail -40`.
+- No network or shared Wi-Fi is needed. The computer and the printer talk directly over the cable.
+- The URI's `port=` part only matters when several printers are connected. The serial number may be the
+  same on every printer, so the backend then picks the one on that USB port.
+- **Not over USB yet:** magnetic stripe encoding. A job with track data fails with a clear message; print
+  it over the network (`xid8300://`). Everything else (colour/K/UV, two-sided cards, printer settings,
+  smart-card encoding) uses the same steps as the network connection.
+- **Experimental:** the USB protocol comes from the Windows USB driver (docs/PROTOCOL.md §12) and is tested
+  against a mock printer only. Please report results, ideally with `XID8300_TRACE=1` in the CUPS log.
+- Do **not** create a queue with CUPS's own `usb://` address for this printer; use `xid8300usb://`.
+- The USB backend (`/usr/lib/cups/backend/xid8300usb`, mode 0700) runs as root so it can open the device.
+  If it reports that another program uses the printer, check for `ipp-usb` or a stuck job.
 
-The most useful item would be a USBPcap/Wireshark capture of the Windows driver printing one card over USB.
+How it works: over USB the printer is a SCSI device behind USB Bulk-Only Transport (the same transport USB
+disks use, but with a vendor class so no disk driver binds). The backend sends the Windows USB monitor's SCSI
+commands with libusb: WRITE(10) for the image planes, MODE SELECT for the printer settings, vendor commands
+for card movement and transfer. See docs/PROTOCOL.md §12.
 
 ## ID cards on both sides (like Windows)
 
@@ -379,7 +389,7 @@ because the driver applies areas after rotation.
 - The chip-side protocol: it lives in the encoding program you supply, not in this driver.
 - K-secure / "Security erase" (see above), the "Page split" and "Only text" black modes, UV from text or image
   files, the dither slider, and "Starts from magnetic encoding".
-- USB (see the *USB* section).
+- Magnetic stripe encoding over USB (see the *USB* section).
 
 ## Help wanted: things to verify on real printers
 
@@ -392,7 +402,7 @@ because the driver applies areas after rotation.
 4. **Smart card.** With the station engaged, check that the printer's reader shows up in `pcsc_scan` and sees
    the card.
 5. **Peel-off.** Check that peel-off areas come out as expected on a "PO" ribbon.
-6. **USB.** See the *USB* section.
+6. **USB.** Print test cards over USB and report the result (see the *USB* section).
 
 Run with `XID8300_TRACE=1` in the backend environment to hex-dump every frame the printer sends. A packet
 capture of the Windows driver printing one card (`tcp.port == 50710`) settles most questions quickly.
@@ -422,6 +432,10 @@ checks:
 - smart card: station positions and `ICControl` engage/release codes, program arguments, stdin data and
   environment, contactless → contact → magnetic order, and each exit code (OK, reject, cancel, error,
   missing program) ejecting the card with the right CUPS result
+
+- USB: the same jobs through `tests/mock_xid8300_usb.py` (Bulk-Only Transport over a Unix socket), checking
+  the Windows USB monitor's command order, the settings page, smart-card stations, the refusal of magnetic
+  stripe jobs, and that every plane is byte-identical to the network transport's
 
 The planes the mock receives are saved as PGM images in `tests/out/<case>/`.
 

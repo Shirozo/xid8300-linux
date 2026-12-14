@@ -442,7 +442,7 @@ PDR24PM64 does. This also makes captures from a Windows PC directly comparable.
 | U8 | Magnetic-stripe (P_WriteMG, code 1/sub 09) and IC encoding framing details | not needed for printing; only partly decoded | analyse P_WriteMG 0x180003080 if needed |
 | U9 | Whether the printer accepts a LUT upload (`P_LUTOut`, code 3) instead of host-side LUT | exported but unused by the monitor | test carefully |
 | U10 | 0x86 plane purpose (peel-off?) and 0x88 K-secure semantics on the printer | inferred from strings/UI | capture with those options |
-| U11 | USB transport ("XID8300U Port", ScsiId registry value) | USB monitor not shipped in this package | — |
+| U11 | USB transport ("XID8300U Port", ScsiId registry value) | **resolved in §12** from the USB driver CD (SCSI over Bulk-Only Transport); not yet run on hardware | print over USB with `XID8300_TRACE=1` |
 | U12 | Mag-stripe tracks: Lo-Co/Hi-Co selection (DM+0xee 0x10 vs 0x11) | only gating observed | — |
 
 Nothing here was observed at runtime: all statements are from static analysis (Ghidra 12.1.4 via REA) of the shipped
@@ -597,6 +597,8 @@ plane drives a peel-off ("PO") ribbon panel (UI strings "YMCK-PO", "1. Peeloff")
 
 ## 9. USB connection (what is known)
 
+> Superseded by §12: the USB driver files were later found on the driver CD and analysed.
+
 - Only the **network** port monitor ("XID8300N Port", PDR24PM64.dll + PCP24CT64.dll) is in this driver package.
   The rendering DLL also reads the registry key `…\Monitors\XID8300U Port\Ports` (0x71901588) and, first of all,
   a value `ScsiId` (0x71906a90); its address report for Escape 0x238c id 0x901 (0x71906cd0) has three types:
@@ -710,3 +712,100 @@ lowers the other two by half that. Implemented in the Linux filter.
 
 **UI only:** Configuration page unit flags (only the ISO/JIS magnetic encoder type reaches the GD), Load/Save,
 Version, the unlabelled checkboxes 3234/3236.
+
+---
+
+## 12. USB connection (PCP23CT64.dll, PDR23PM64.dll, PDR23UD6.sys)
+
+The driver CD "XID8300 5.8.5.0 USB-7.1.0 Ethernet" and the Windows 8.1 driver 8.0.1 do contain the USB
+part (`USB_Soft/`), which §9 could not find in the network-only package: the USB port monitor
+`PDR23PM64.dll` ("XID8300U Port"), its command library `PCP23CT64.dll` (sha256 `547f9c8e…5b1`), an ASPI
+shim `PDR23UA64.DLL` and the kernel driver `PDR23UD6.sys` (sha256 `09864a6b…dbc`). Analysed with REA
+(Ghidra 12.2). Behaviour on a real printer is **not yet verified**.
+
+### 12.1 Transport [obs]
+- `PDR23UD.inf` binds USB `VID_04F1&PID_405F` … `PID_4068` (10 devices) and maps each to a pseudo SCSI ID
+  (`PDR23_SCSI0` … `9`). A real XID8100 reports `04f1:405f`, "G-Printec, Inc." / "Card Printer", serial
+  `0000000001`, one interface: class 0xFF, subclass 0x06, protocol 0x50, bulk OUT 0x02, bulk IN 0x81
+  (`lsusb -v` on Debian 13).
+- `PDR23UD6.sys` 0x12dd0 builds a standard **USB Mass Storage Bulk-Only Transport** CBW: signature
+  `USBC`, tag 0, data length, flags 0x80 unless the SRB direction is "out" (ASPI flag 0x10), LUN 0, the real
+  CDB length (6/10/12); it checks the `USBS` CSW signature (0x12845).
+- `PCP23CT64.dll` sends each command as an ASPI `SRB_ExecSCSICmd` (`SendASPI32Command`, 0x180004e20) with a
+  40-second wait. Its result (0x180004b50): SCSI status GOOD → 0; BUSY → 1 (retry after 20 ms); CHECK
+  CONDITION → `status = sense[2] << 16 | sense[12] << 8 | sense[13]` (full sense-key byte, ASC, ASCQ), then
+  0x2D300/0x2D400/0x2D500 → 2/4/5, anything else → −(status | 0x01000000). **These are the same status values
+  as the network protocol (§10), so the status table and the busy handling are shared.** Over BOT, CHECK
+  CONDITION is CSW status 1 followed by REQUEST SENSE (0x03, 18 bytes).
+- There is no greeting, StartJob or go-ahead (§3.3). Big-endian fields in the CDBs.
+
+### 12.2 Commands [obs, PCP23CT64 builders 0x180005050–0x1800065a0]
+| Monitor call | CDB | Data |
+|---|---|---|
+| TestUnitReady | `00 00 00 00 00 00` | — |
+| RezeroUnit(n) | `01 n&1f 00 00 00 00` | — |
+| StandardInquiry | `12 00 00 00 60 00` | in, 96 |
+| ModeSense(page) | `1A 00 page 00 len 00`; page 0x23 = 44 B, 0x2D = 104 B, 0x28/0x2A/0x2C/0x2E/0x2F | in |
+| ModeSelect(page) | `15 10 page 00 len 00`; page 0x2B = 24 B, 0x28 = 32, 0x2A = 10, 0x2C = 24, 0x2D = 80 | out |
+| ImageOut | `2A 00 (side<<3)\|plane off[3] len[3] 00` (WRITE(10)); off = 0 | out, plane bytes |
+| WriteBuffer | `3B mode buffer off[3] len[3] 00` | out |
+| ReadPosition | `34 00 … 00` (10 bytes) | in, 8 |
+| card control | `31 sub b2 00 b4 00 00 pos 00 00` (vendor) | — |
+| ICControl | `32 (unit<<2)\|release 00 … 00` (10 bytes, vendor) | — |
+| DefineLUT | `24 …` | out |
+| magnetic write/read | `2F` WriteMagData (JIS-II), `2D` WriteISO3TrackMagData, `2E` / `2C` reads (vendor) | §12.6 |
+| other | `1D` SendDiagnostic, `3C` ReadBuffer, `3D` PasswordSet, `3E`/`3F` Get/SetPrintingStatus, `4C`/`4D` LogSelect/LogSense | |
+
+**Card control (0x31)**, built by 0x1800054e0: byte 2 = mask << 1 | immediate (bit 0); byte 4 = bit0 side
+(Print, SecurityPrint) | bit1 card flag (the network flag 0x10) | bit2 (the network flag 0x80); byte 7 =
+position. The monitor always sets immediate and then polls TestUnitReady.
+
+| sub | export | network equivalent (§3.4) |
+|---|---|---|
+| 0x01 | LoadCard(pos) | LoadCard |
+| 0x08 | Print(mask, side) | PrintOnFilm; mask bits as the monitor's (1 YMC, 2 K, 4 UV, 8 0x86, 0x10/0x20 UV mode) |
+| 0x09 | RetransferAndEject | PrintOnCard mode 5 |
+| 0x0A | RetransferAndTurn | PrintOnCard mode 0 + flag 0x10 (first side of a duplex card) |
+| 0x0B | MoveCard(pos) | MoveCard |
+| 0x0C | SecurityPrint (mask 2) | SecurityPrint |
+| 0x0D | Retransfer | PrintOnCard mode 0 (UV printed in its own pass afterwards) |
+
+**ImageOut plane codes** differ from the network ids (PDR23PM64 0x50405c70 with the record reader 0x504081ac):
+Y (0x81) = 3, M (0x82) = 2, C (0x83) = 1, K (0x84) and K-secure (0x88) = 0, UV (0x87) = 4, 0x86 = 5.
+Sent in the order Y, M, C, K, [K-secure], UV, 0x86 like the network monitor.
+
+**ReadPosition** (0x50406234): byte 0 bit2 set = no card → −1, or −2 if byte 1 bit0 is set; else position =
+byte 7. Unit-attention statuses 0x062800/0x062900 are retried.
+
+### 12.3 Job and card flow (PDR23PM64 0x504089f8, 0x504047a4) [obs]
+1. CheckIfConnected (INQUIRY), then **WriteBuffer mode 2, buffer 0x60, 96 bytes**: user name UTF-16LE[16] +
+   document name UTF-16LE[32] (0x50406a84). At the end of the job the same buffer is sent zeroed (0x50403ee0).
+2. Per card: ModeSense page 0x23 (status), INQUIRY, then **ModeSelect page 0x2B**, 24 bytes:
+   `2B 16`, then one byte per setting in this order: `L M N O P W U V H F J K 0xC8 * ) ( G ] ^ _`, then
+   `FF FF`; a setting absent from the 0xC0 record is 0xFF (0x50406c88). Sent for every card, even with no
+   settings. TLVs 0xF0–0xF2 stay in the monitor as on the network.
+3. Card feed as on the network (0x50405944): ReadPosition, LoadCard or MoveCard (immediate), TestUnitReady
+   until ready or 0x2D400; power saving (0x02FD00) is answered with RezeroUnit(1).
+4. Film passes and transfers exactly as the network monitor (same masks 0xF / 0xB / 3 / 4 / 0x200, same UV
+   overlap test, TestUnitReady accepting 0x2D400 then 0x2D300), with Retransfer / RetransferAndTurn /
+   RetransferAndEject in place of the PrintOnCard modes.
+5. Eject after an error: MoveCard(4), then TestUnitReady until it stops answering busy; 0x02D000, 0x42A200
+   and 0x42B200 also end that wait.
+
+### 12.4 Smart card [obs, 0x50408b78]
+Same flow as §7: contactless = unit 1 at position 2, contact = unit 0 at position 1; ICControl(unit, 0)
+engages, ICControl(unit, 1) releases. The 10 encoder-info bytes for the plug-in are bytes 21–30 of
+ModeSense page 0x2D (0x50406fb0).
+
+### 12.5 Linux implementation
+`src/xid8300_usb.c` implements BOT with libusb-1.0 (reset recovery: class request 0xFF, clear halts);
+`src/xid8300.c` uses the commands above when the URI scheme is `xid8300usb`. The backend is installed a
+second time as `backend/xid8300usb` with mode 0700, so cupsd runs it as root to open the device. Discovery
+(no arguments) lists `xid8300usb://Matica/XID8300?serial=SN&port=BUS-PORTS`; the port only breaks ties,
+since the serial number may be the same on every unit.
+
+### 12.6 Not implemented over USB
+Magnetic stripe encoding: the USB library uses different track formats (`CXCMD_WriteISO3TrackMagData`
+0x180002320, opcode 0x2D: track-1 formats 0xA6/0xA7/0xA8, track 2 0xB4, track 3 0xC4/0xC6/0xC7;
+`CXCMD_WriteMagData`, opcode 0x2F with a 6-byte header, for JIS-II) whose exact layout is not decoded yet. A job with track data fails with a clear message instead of
+feeding a card.
