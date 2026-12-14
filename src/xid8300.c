@@ -6,6 +6,12 @@
  * call sequence of the Windows port monitor PDR24PM64.dll (docs/PROTOCOL.md §2-3).
  *
  * Device URI:  xid8300://host[:port]      (default port 50710)
+ *              xid8300usb://Matica/XID8300?serial=SN[&port=BUS-PORTS]  (USB, §12)
+ *
+ * Over USB the same card flow is sent as SCSI commands through USB Bulk-Only
+ * Transport (xid8300_usb.c), following the Windows USB port monitor
+ * PDR23PM64.dll and PCP23CT64.dll.  The backend is installed under both names;
+ * argv[0] / the URI scheme selects the transport.
  *
  * Magnetic stripe encoding (records 0x40..0x47) follows §6.  Smart-card
  * encoding (records 0x20/0x21, §7) positions the card and engages the station
@@ -15,6 +21,7 @@
  */
 
 #include "xid8300.h"
+#include "xid8300_usb.h"
 
 #include <cups/backend.h>
 #include <cups/cups.h>
@@ -52,6 +59,7 @@
 #define XERR_IC_FAILED      (-0x10000003)   /* program failed / timed out */
 #define XERR_IC_REJECT      (-0x10001001)   /* program exit 10 = plug-in 0x1001 */
 #define XERR_IC_CANCEL      (-0x10001002)   /* program exit 11 = plug-in 0x1002 */
+#define XERR_UNSUPPORTED    (-0x10002001)   /* job needs something USB cannot do yet */
 
 #ifndef XID8300_LIBDIR
 #  define XID8300_LIBDIR    "/usr/lib/cups/xid8300"
@@ -93,8 +101,9 @@ typedef struct
 
 typedef struct
 {
-  int      fd;
-  uint32_t tag;
+  int       fd;
+  uint32_t  tag;
+  xid_usb_t *usb;               /* non-NULL: USB transport (§12) */
 } xid_t;
 
 typedef struct
@@ -402,6 +411,87 @@ classify(int rc, const reply_t *r)
   return (0);
 }
 
+
+/*
+ * USB: one SCSI command (§12).  Same result convention as classify(): after
+ * CHECK CONDITION the sense data gives status = sense key byte << 16 | ASC << 8
+ * | ASCQ, exactly the values the network protocol reports (PCP23CT64
+ * 0x180004b50 reads SRB sense bytes 2, 12 and 13).
+ */
+
+static int
+usb_command(xid_t *x, const uint8_t *cdb, int cdb_len, int data_in, uint8_t *data, uint32_t len)
+{
+  static const uint8_t request_sense[6] = { 0x03, 0, 0, 0, 18, 0 };
+  uint8_t  sense[18];
+  uint32_t st;
+  int      rc;
+
+  if (verbose_frames)
+    hexdump(data_in ? "cdb in" : "cdb out", cdb, (size_t)cdb_len);
+
+  rc = xid_usb_scsi(x->usb, cdb, cdb_len, data_in, data, len, NULL, REPLY_TIMEOUT_MS);
+
+  if (rc == XID_SCSI_GOOD)
+  {
+    if (verbose_frames && data_in && len)
+      hexdump("data", data, len < 64 ? len : 64);
+    return (0);
+  }
+
+  if (rc != XID_SCSI_CHECK)
+  {
+    fputs("ERROR: USB communication with the printer failed.\n", stderr);
+    return (XERR_COMM);
+  }
+
+  memset(sense, 0, sizeof(sense));
+  if (xid_usb_scsi(x->usb, request_sense, 6, 1, sense, sizeof(sense), NULL, REPLY_TIMEOUT_MS) !=
+      XID_SCSI_GOOD)
+  {
+    fputs("ERROR: USB: unable to read the printer status (REQUEST SENSE).\n", stderr);
+    return (XERR_COMM);
+  }
+
+  st = ((uint32_t)sense[2] << 16) | ((uint32_t)sense[12] << 8) | sense[13];
+
+  if (verbose_frames)
+    fprintf(stderr, "DEBUG: sense 0x%06X for command 0x%02X\n", st, cdb[0]);
+
+  switch (st)
+  {
+    case XST_BUSY_2 : return (2);
+    case XST_BUSY_4 : return (4);
+    case XST_BUSY_5 : return (5);
+    default :         return (-(int)((st & 0xffffff) | 0x1000000));
+  }
+}
+
+/* Card control, vendor opcode 0x31 (PCP23CT64 0x1800054e0):
+ *   [1] sub-command   [2] mask << 1 | immediate   [4] flag bits   [7] position */
+static int usb_retry(xid_t *x, const uint8_t *cdb, int cdb_len, int data_in, uint8_t *data,
+                     uint32_t len, int max_tries);
+
+static int
+usb_card(xid_t *x, uint8_t sub, uint8_t b2, uint8_t b4, uint8_t pos, int max_tries)
+{
+  uint8_t cdb[10] = { 0x31, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+  cdb[1] = sub & 0x1f;
+  cdb[2] = b2;
+  cdb[4] = b4;
+  cdb[7] = pos;
+  return (usb_retry(x, cdb, sizeof(cdb), 0, NULL, 0, max_tries));
+}
+
+#define USB_LOADCARD          0x01
+#define USB_PRINT             0x08
+#define USB_RETRANSFER_EJECT  0x09
+#define USB_RETRANSFER_TURN   0x0a
+#define USB_MOVECARD          0x0b
+#define USB_SECURITYPRINT     0x0c
+#define USB_RETRANSFER        0x0d
+
 /*
  * Printer status texts from the Windows monitor's message table (PDR24PM64
  * 0x50410420, docs/PROTOCOL.md §2.4).  'wait' = 1: the monitor offers "Retry", so
@@ -527,10 +617,14 @@ wait_on_status(xid_t *x, int rc, int *waited_ms)
     uint8_t f[20];
     reply_t *r = malloc(sizeof(reply_t));
 
-    /* RezeroUnit(1), as the monitor does for power saving (0x5040ad70). */
+    /* RezeroUnit(1), as the monitor does for power saving (0x5040ad70);
+     * over USB the SCSI REZERO UNIT command (opcode 0x01). */
+    static const uint8_t rezero[6] = { 0x01, 0x01, 0, 0, 0, 0 };
+
     build_ctl(f, 0, 0x03, 0x01, 0x00);
     for (int n = 0; n < 10 && r; n ++)
-      if (classify(xid_command(x, f, sizeof(f), r), r) <= 0)
+      if ((x->usb ? usb_command(x, rezero, 6, 0, NULL, 0)
+                  : classify(xid_command(x, f, sizeof(f), r), r)) <= 0)
         break;
       else
         msleep(100);
@@ -553,15 +647,55 @@ wait_done(void)
   }
 }
 
+/* One command for retry_loop(): a network frame or a USB CDB. */
+typedef struct
+{
+  uint8_t       *f;             /* TCP */
+  size_t        len;
+  reply_t       *r;
+  const uint8_t *cdb;           /* USB */
+  int           cdb_len;
+  int           data_in;
+  uint8_t       *data;
+  uint32_t      data_len;
+} xreq_t;
+
+static int
+send_once(xid_t *x, xreq_t *q)
+{
+  if (q->cdb)
+    return (usb_command(x, q->cdb, q->cdb_len, q->data_in, q->data, q->data_len));
+  return (classify(xid_command(x, q->f, q->len, q->r), q->r));
+}
+
+static int retry_loop(xid_t *x, xreq_t *q, int max_tries);
+
 /* Send until the printer stops answering "busy" (monitor: sleep 100 ms). */
 static int
 command_retry(xid_t *x, uint8_t *f, size_t len, reply_t *r, int max_tries)
+{
+  xreq_t q = { f, len, r, NULL, 0, 0, NULL, 0 };
+
+  return (retry_loop(x, &q, max_tries));
+}
+
+static int
+usb_retry(xid_t *x, const uint8_t *cdb, int cdb_len, int data_in, uint8_t *data, uint32_t len,
+          int max_tries)
+{
+  xreq_t q = { NULL, 0, NULL, cdb, cdb_len, data_in, data, len };
+
+  return (retry_loop(x, &q, max_tries));
+}
+
+static int
+retry_loop(xid_t *x, xreq_t *q, int max_tries)
 {
   int waited = 0;
 
   for (int n = 1;; n ++)
   {
-    int rc = classify(xid_command(x, f, len, r), r);
+    int rc = send_once(x, q);
 
     if (wait_on_status(x, rc, &waited))
     {
@@ -608,6 +742,14 @@ cmd_tur(xid_t *x)
   uint8_t f[20];
   reply_t *r = malloc(sizeof(reply_t));
   int     rc;
+
+  if (x->usb)
+  {
+    static const uint8_t tur[6] = { 0x00, 0, 0, 0, 0, 0 };
+
+    free(r);
+    return (usb_command(x, tur, 6, 0, NULL, 0));
+  }
 
   build_ctl(f, 0, 0x01, 0, 0);
   rc = classify(xid_command(x, f, sizeof(f), r), r);
@@ -661,7 +803,25 @@ cmd_read_position(xid_t *x)
    * failing the job, as the rest of the backend does. */
   for (int n = 0; n < 10 * 60 * 10; n ++)
   {
-    int c = classify(xid_command(x, f, sizeof(f), r), r);
+    /* USB: SCSI READ POSITION (0x34), 8 bytes: byte 0 bit2 = no card (byte 1
+     * bit0 selects -2 / -1), else position = byte 7 (PDR23PM64 0x50406234). */
+    static const uint8_t rp[10] = { 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    uint8_t              pb[8];
+    int                  c;
+
+    if (x->usb)
+    {
+      memset(pb, 0, sizeof(pb));
+      c = usb_command(x, rp, sizeof(rp), 1, pb, sizeof(pb));
+      if (c == 0)
+      {
+        wait_done();
+        rc = (pb[0] & 4) ? ((pb[1] & 1) ? -2 : -1) : pb[7];
+        break;
+      }
+    }
+    else
+      c = classify(xid_command(x, f, sizeof(f), r), r);
 
     if (wait_on_status(x, c, &waited))          /* preheating, initializing, ... */
       continue;
@@ -701,8 +861,13 @@ cmd_load_card(xid_t *x, int pos, int flag)
   reply_t *r = malloc(sizeof(reply_t));
   int     rc;
 
-  build_ctl(f, 2, 0x04, flag ? 0x10 : 0x00, (uint8_t)pos);
-  rc = command_retry(x, f, sizeof(f), r, 10);
+  if (x->usb)        /* LoadCard: immediate, byte 4 bit1 = the 0x10 flag */
+    rc = usb_card(x, USB_LOADCARD, 0x01, flag ? 0x02 : 0x00, (uint8_t)pos, 10);
+  else
+  {
+    build_ctl(f, 2, 0x04, flag ? 0x10 : 0x00, (uint8_t)pos);
+    rc = command_retry(x, f, sizeof(f), r, 10);
+  }
   free(r);
   return (rc);
 }
@@ -715,8 +880,13 @@ cmd_move_card(xid_t *x, int pos, int p5, int p6)
   uint8_t flags = p5 ? (p6 ? 0x90 : 0x10) : (p6 ? 0x80 : 0x00);
   int     rc;
 
-  build_ctl(f, 2, 0x05, flags, (uint8_t)pos);
-  rc = command_retry(x, f, sizeof(f), r, 10);
+  if (x->usb)        /* MoveCard: byte 4 bit1 = flag 0x10, bit2 = flag 0x80 */
+    rc = usb_card(x, USB_MOVECARD, 0x01, (uint8_t)((p5 ? 0x02 : 0) | (p6 ? 0x04 : 0)), (uint8_t)pos, 10);
+  else
+  {
+    build_ctl(f, 2, 0x05, flags, (uint8_t)pos);
+    rc = command_retry(x, f, sizeof(f), r, 10);
+  }
   free(r);
   return (rc);
 }
@@ -739,8 +909,13 @@ cmd_print_on_film(xid_t *x, unsigned mask, int second)
   if (mask & M_UV)  p2 |= 0x40;
   if (mask & M_86)  p2 |= 0x20;
 
-  build_ctl(f, 2, 0x06, p1, p2);
-  rc = command_retry(x, f, sizeof(f), r, RETRY_LIMIT);
+  if (x->usb)        /* Print: byte 2 = mask << 1 | immediate, byte 4 = side */
+    rc = usb_card(x, USB_PRINT, (uint8_t)((mask << 1) | 1), second ? 1 : 0, 0, RETRY_LIMIT);
+  else
+  {
+    build_ctl(f, 2, 0x06, p1, p2);
+    rc = command_retry(x, f, sizeof(f), r, RETRY_LIMIT);
+  }
   free(r);
   return (rc);
 }
@@ -753,8 +928,13 @@ cmd_security_print(xid_t *x, int second)
   reply_t *r = malloc(sizeof(reply_t));
   int     rc;
 
-  build_ctl(f, 2, 0x0b, second ? 0x20 : 0x00, 0x08);
-  rc = command_retry(x, f, sizeof(f), r, RETRY_LIMIT);
+  if (x->usb)        /* SecurityPrint(2): byte 2 = 2 << 1 | immediate */
+    rc = usb_card(x, USB_SECURITYPRINT, 0x05, second ? 1 : 0, 0, RETRY_LIMIT);
+  else
+  {
+    build_ctl(f, 2, 0x0b, second ? 0x20 : 0x00, 0x08);
+    rc = command_retry(x, f, sizeof(f), r, RETRY_LIMIT);
+  }
   free(r);
   return (rc);
 }
@@ -765,6 +945,17 @@ cmd_print_on_card(xid_t *x, card_mode_t mode)
   uint8_t f[24];
   reply_t *r = malloc(sizeof(reply_t));
   int     rc;
+
+  /* USB has one command per transfer kind (PDR23PM64 0x50406008):
+   * RetransferAndEject = PrintOnCard mode 5, RetransferAndTurn = mode 0 with
+   * flag 0x10 (first side of a duplex card), Retransfer = mode 0. */
+  if (x->usb)
+  {
+    free(r);
+    return (usb_card(x, mode == CARD_FINAL ? USB_RETRANSFER_EJECT :
+                        mode == CARD_FIRST ? USB_RETRANSFER_TURN : USB_RETRANSFER,
+                     0x01, 0, 0, RETRY_LIMIT));
+  }
 
   frame_header(f, 0xF0, 1, 24, 2);
   f[16] = 0x07;
@@ -778,13 +969,46 @@ cmd_print_on_card(xid_t *x, card_mode_t mode)
   return (rc);
 }
 
+/* USB ImageOut plane codes (PDR23PM64 0x50405c70 + record reader 0x504081ac):
+ * Y = 3, M = 2, C = 1, K and K-secure = 0, UV = 4, 0x86 = 5. */
+static uint8_t
+usb_plane(uint8_t id)
+{
+  switch (id)
+  {
+    case 0x01 : return (3);
+    case 0x02 : return (2);
+    case 0x04 : return (1);
+    case 0x40 : return (4);
+    case 0x20 : return (5);
+    default :   return (0);         /* 0x08: K */
+  }
+}
+
 static int
 cmd_image_out(xid_t *x, uint8_t id, const uint8_t *data, uint32_t len, int second)
 {
-  size_t  total = ((size_t)len + 0x1f) & ~(size_t)3;
-  uint8_t *f    = calloc(1, total);
-  reply_t *r    = malloc(sizeof(reply_t));
+  size_t  total;
+  uint8_t *f;
+  reply_t *r;
   int     rc;
+
+  if (x->usb)
+  {
+    /* SCSI WRITE(10), opcode 0x2A (PCP23CT64 0x180005390): byte 2 = side << 3
+     * | plane, bytes 3-5 = offset 0, bytes 6-8 = length, then the plane. */
+    uint8_t cdb[10] = { 0x2a, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    cdb[2] = (uint8_t)((second ? 0x08 : 0) | usb_plane(id));
+    cdb[6] = (uint8_t)(len >> 16);
+    cdb[7] = (uint8_t)(len >> 8);
+    cdb[8] = (uint8_t)len;
+    return (usb_retry(x, cdb, sizeof(cdb), 0, (uint8_t *)data, len, RETRY_LIMIT));
+  }
+
+  total = ((size_t)len + 0x1f) & ~(size_t)3;
+  f     = calloc(1, total);
+  r     = malloc(sizeof(reply_t));
 
   if (!f || !r)
   {
@@ -811,11 +1035,35 @@ static int
 cmd_info(xid_t *x, uint16_t code, const uint8_t *ids, int n, uint16_t want, size_t want_len)
 {
   uint8_t f[64];
-  reply_t *r = malloc(sizeof(reply_t));
-  size_t  len = build_info(f, code, ids, n);
+  reply_t *r;
+  size_t  len;
   int     rc;
 
-  rc = command_retry(x, f, len, r, 10);
+  if (x->usb)
+  {
+    /* USB (PDR23PM64 0x504047a4): status = MODE SENSE page 0x23 (44 bytes),
+     * properties = INQUIRY (96 bytes). */
+    uint8_t cdb[6] = { 0, 0, 0, 0, 0, 0 }, buf[0x60];
+    uint8_t blen = code == 6 ? 0x2c : 0x60;
+
+    if (code == 6)
+    {
+      cdb[0] = 0x1a;
+      cdb[2] = 0x23;
+    }
+    else
+      cdb[0] = 0x12;
+    cdb[4] = blen;
+
+    memset(buf, 0, sizeof(buf));
+    if ((rc = usb_retry(x, cdb, 6, 1, buf, blen, 10)) == 0)
+      hexdump(code == 6 ? "status" : "inquiry", buf, blen);
+    return (rc);
+  }
+
+  r   = malloc(sizeof(reply_t));
+  len = build_info(f, code, ids, n);
+  rc  = command_retry(x, f, len, r, 10);
 
   if (rc == 0)
   {
@@ -857,6 +1105,35 @@ cmd_settings(xid_t *x, const uint8_t *items, uint32_t items_len)
   size_t  off = 16;
   reply_t *r;
   int     rc;
+
+  if (x->usb)
+  {
+    /* USB: MODE SELECT page 0x2B, 24 bytes, one byte per setting in this fixed
+     * order, 0xFF = leave the printer's value (PDR23PM64 0x50406c88).  The
+     * monitor sends it for every card, even with no settings. */
+    static const uint8_t usb_order[20] =
+    {
+      0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x57, 0x55, 0x56, 0x48, 0x46,
+      0x4a, 0x4b, 0xc8, 0x2a, 0x29, 0x28, 0x47, 0x5d, 0x5e, 0x5f
+    };
+    static const uint8_t cdb[6] = { 0x15, 0x10, 0x2b, 0, 0x18, 0 };
+    uint8_t page[0x18];
+
+    memset(page, 0xff, sizeof(page));
+    page[0] = 0x2b;
+    page[1] = 0x16;
+    for (size_t o = 0; o < sizeof(usb_order); o ++)
+      for (uint32_t i = 0; items && i + 3 < items_len; i += 2u + items[i + 1])
+        if (items[i] == usb_order[o] && items[i + 2] >= 1)
+        {
+          page[2 + o] = items[i + 3];
+          break;
+        }
+
+    if (verbose_frames)
+      hexdump("settings", page, sizeof(page));
+    return (usb_retry(x, cdb, 6, 0, page, sizeof(page), RETRY_LIMIT));
+  }
 
   for (size_t o = 0; o < sizeof(order); o ++)
   {
@@ -1073,6 +1350,87 @@ fail:
   x->fd = -1;
   free(buf);
   return (rc);
+}
+
+
+/*
+ * USB session (§12.3): no greeting or go-ahead.  The monitor checks the
+ * printer with INQUIRY (CheckIfConnected) and announces the job with WRITE
+ * BUFFER mode 2, buffer 0x60: user name UTF-16LE[16] + document name
+ * UTF-16LE[32].  At the end of the job it sends the same buffer zeroed.
+ */
+
+static int
+usb_job_info(xid_t *x, const char *user, const char *title)
+{
+  static const uint8_t cdb[10] = { 0x3b, 0x02, 0x60, 0, 0, 0, 0, 0, 0x60, 0 };
+  uint8_t buf[0x60];
+
+  memset(buf, 0, sizeof(buf));
+  if (user)
+    put_utf16le(buf, 16, user);
+  if (title)
+    put_utf16le(buf + 0x20, 32, title);
+
+  return (usb_retry(x, cdb, sizeof(cdb), 0, buf, sizeof(buf), 10));
+}
+
+/* Returns 0 = session ready, 1 = retry later, -1 = fatal. */
+static int
+usb_session_start(xid_t *x, const char *serial, const char *port, const char *user,
+                  const char *title)
+{
+  static const uint8_t inquiry[6] = { 0x12, 0, 0, 0, 0x60, 0 };
+  uint8_t              inq[0x60];
+  char                 err[256];
+  int                  rc;
+
+  x->tag = 0;
+
+  if ((x->usb = xid_usb_open(serial, port, err, sizeof(err))) == NULL)
+  {
+    fprintf(stderr, "INFO: Unable to open the printer on USB (%s), will retry.\n", err);
+    return (1);
+  }
+
+  fputs("STATE: -connecting-to-device\n", stderr);
+
+  memset(inq, 0, sizeof(inq));
+  if ((rc = usb_retry(x, inquiry, 6, 1, inq, sizeof(inq), 10)) != 0)
+  {
+    report_error("Printer check (INQUIRY)", rc);
+    goto fail;
+  }
+
+  fprintf(stderr, "DEBUG: USB printer: %.8s %.16s %.4s\n", inq + 8, inq + 16, inq + 32);
+
+  if ((rc = usb_job_info(x, user, title)) != 0)
+  {
+    report_error("Job start", rc);
+    goto fail;
+  }
+
+  return (0);
+
+fail:
+  xid_usb_close(x->usb);
+  x->usb = NULL;
+  return (rc == XERR_COMM ? 1 : -1);
+}
+
+static void
+xid_close(xid_t *x)
+{
+  if (x->usb)
+  {
+    usb_job_info(x, NULL, NULL);
+    xid_usb_close(x->usb);
+    x->usb = NULL;
+  }
+
+  if (x->fd >= 0)
+    close(x->fd);
+  x->fd = -1;
 }
 
 
@@ -1470,6 +1828,16 @@ cmd_ic_control(xid_t *x, int unit, int release)
   reply_t *r = malloc(sizeof(reply_t));
   int     rc;
 
+  if (x->usb)
+  {
+    /* Vendor opcode 0x32 (PCP23CT64 0x180005650): byte 1 = unit << 2 | release. */
+    uint8_t cdb[10] = { 0x32, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    cdb[1] = (uint8_t)(((unit & 1) << 2) | (release & 1));
+    free(r);
+    return (usb_retry(x, cdb, sizeof(cdb), 0, NULL, 0, RETRY_LIMIT));
+  }
+
   build_ctl(f, 0, 0x0a, (uint8_t)((((release & 1) << 2) | (unit & 1)) << 4), 0);
   rc = command_retry(x, f, sizeof(f), r, RETRY_LIMIT);
   free(r);
@@ -1487,6 +1855,21 @@ cmd_encoder_info(xid_t *x, uint8_t info[10])
   size_t  n = 0;
 
   memset(info, 0, 10);
+
+  if (x->usb)
+  {
+    /* MODE SENSE page 0x2D (104 bytes); bytes 21-30 are the encoder info
+     * (PDR23PM64 0x50406fb0). */
+    static const uint8_t cdb[6] = { 0x1a, 0, 0x2d, 0, 0x68, 0 };
+    uint8_t buf[0x68];
+
+    memset(buf, 0, sizeof(buf));
+    free(r);
+    if (usb_retry(x, cdb, 6, 1, buf, sizeof(buf), 10) != 0)
+      return (0);
+    memcpy(info, buf + 21, 10);
+    return (10);
+  }
 
   if (command_retry(x, f, build_info(f, 0x0a, ids, 1), r, 10) == 0 && r->code == 4)
   {
@@ -1763,6 +2146,15 @@ print_card(xid_t *x, side_t *first, side_t *second, side_t *enc)
 
   int station = first_station(enc), encode = station != POS_PRINT;
 
+  /* Over USB the magnetic encoder takes different track formats
+   * (CXCMD_WriteISO3TrackMagData, docs/PROTOCOL.md §12.6); not implemented. */
+  if (x->usb && need_mag(enc))
+  {
+    fputs("ERROR: Magnetic stripe encoding over USB is not supported yet; print this job over the "
+          "network (xid8300://) instead.\n", stderr);
+    return (XERR_UNSUPPORTED);
+  }
+
   if (enc->has_tracks && !mag_option)
     fputs("WARNING: Track data present but magnetic encoding is off in the job header; not encoded.\n", stderr);
   if ((enc->ic[0] && !(ic_option & 0x10)) || (enc->ic[1] && !(ic_option & 0x20)))
@@ -1965,19 +2357,27 @@ read_side(int fd, side_t *s, int *eoj)
 int
 main(int argc, char *argv[])
 {
-  const char *uri;
+  const char *uri, *base;
   char       scheme[64], userpass[256], host[256], resource[1024];
-  int        port, fd = 0, eoj = 0, duplex, backfirst, cards = 0;
+  char       usb_serial[128] = "", usb_port[64] = "";
+  int        port, fd = 0, eoj = 0, duplex, backfirst, cards = 0, use_usb;
   uint32_t   copies;
   uint8_t    hdr[XREC_HDR_LEN], job[20];
-  xid_t      x = { -1, 0 };
+  xid_t      x = { -1, 0, NULL };
 
   setbuf(stderr, NULL);
   signal(SIGPIPE, SIG_IGN);
 
+  base = strrchr(argv[0], '/');
+  base = base ? base + 1 : argv[0];
+
   if (argc == 1)
   {
-    puts("network xid8300 \"Unknown\" \"Matica XID8300 (TCP/IP)\"");
+    /* Installed twice: "xid8300" (network) and "xid8300usb" (USB, §12). */
+    if (!strcmp(base, "xid8300usb"))
+      xid_usb_list();
+    else
+      puts("network xid8300 \"Unknown\" \"Matica XID8300 (TCP/IP)\"");
     return (CUPS_BACKEND_OK);
   }
 
@@ -2000,7 +2400,34 @@ main(int argc, char *argv[])
     return (CUPS_BACKEND_STOP);
   }
 
-  if (port <= 0)
+  use_usb = !strcmp(scheme, "xid8300usb");
+
+  if (use_usb)
+  {
+    /* xid8300usb://Matica/XID8300?serial=SN&port=1-8.1 */
+    const char *q = strchr(resource, '?');
+
+    while (q && *q)
+    {
+      const char *key = q + 1, *end = strchr(key, '&');
+      size_t     klen = end ? (size_t)(end - key) : strlen(key);
+      char       *dst = NULL;
+      size_t     dlen = 0, skip = 0;
+
+      if (!strncmp(key, "serial=", 7))
+        dst = usb_serial, dlen = sizeof(usb_serial), skip = 7;
+      else if (!strncmp(key, "port=", 5))
+        dst = usb_port, dlen = sizeof(usb_port), skip = 5;
+
+      if (dst && klen - skip < dlen)
+      {
+        memcpy(dst, key + skip, klen - skip);
+        dst[klen - skip] = '\0';
+      }
+      q = end;
+    }
+  }
+  else if (port <= 0)
     port = XID_TCP_PORT;
 
   if (argc == 7 && (fd = open(argv[6], O_RDONLY)) < 0)
@@ -2029,7 +2456,17 @@ main(int argc, char *argv[])
   ic_option    = job[7];
   printer_host = host;
 
-  fprintf(stderr, "DEBUG: Job: copies=%u duplex=%d host=%s port=%d\n", copies, duplex, host, port);
+  if (use_usb)
+  {
+    static char where[256];
+
+    snprintf(where, sizeof(where), "usb:%s", usb_serial[0] ? usb_serial : "any");
+    printer_host = where;
+    fprintf(stderr, "DEBUG: Job: copies=%u duplex=%d USB serial=%s port=%s\n", copies, duplex,
+            usb_serial[0] ? usb_serial : "(any)", usb_port[0] ? usb_port : "(any)");
+  }
+  else
+    fprintf(stderr, "DEBUG: Job: copies=%u duplex=%d host=%s port=%d\n", copies, duplex, host, port);
 
   while (!eoj)
   {
@@ -2055,10 +2492,11 @@ main(int argc, char *argv[])
     }
 
     /* Connect once the first card is buffered. */
-    while (x.fd < 0)
+    while (x.fd < 0 && !x.usb)
     {
       fputs("STATE: +connecting-to-device\n", stderr);
-      rc = xid_session_start(&x, host, port, argv[2], argv[3]);
+      rc = use_usb ? usb_session_start(&x, usb_serial, usb_port, argv[2], argv[3])
+                   : xid_session_start(&x, host, port, argv[2], argv[3]);
       if (rc < 0)
       {
         free_side(&front);
@@ -2087,12 +2525,12 @@ main(int argc, char *argv[])
       {
         free_side(&front);
         free_side(&back);
-        close(x.fd);
+        xid_close(&x);
         /* Plug-in 0x1002 deletes the job, 0x1001 ends it quietly; other
          * errors need the operator, as the Windows error dialog does. */
         if (rc == XERR_IC_CANCEL)
           return (CUPS_BACKEND_CANCEL);
-        if (rc == XERR_IC_REJECT)
+        if (rc == XERR_IC_REJECT || rc == XERR_UNSUPPORTED)
           return (CUPS_BACKEND_FAILED);
         return (CUPS_BACKEND_STOP);
       }
@@ -2102,14 +2540,12 @@ main(int argc, char *argv[])
     free_side(&back);
   }
 
-  if (x.fd >= 0)
-    close(x.fd);
+  xid_close(&x);
 
   fprintf(stderr, "INFO: %d card(s) printed.\n", cards);
   return (CUPS_BACKEND_OK);
 
 fail_data:
-  if (x.fd >= 0)
-    close(x.fd);
+  xid_close(&x);
   return (CUPS_BACKEND_FAILED);
 }
