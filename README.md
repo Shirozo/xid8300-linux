@@ -1,5 +1,7 @@
 # Linux driver for Matica XID8300 / XID8100 card printers (experimental)
 
+[![Featured in Awesome REA](https://img.shields.io/badge/Featured%20in-Awesome%20REA-f0b429)](https://github.com/AIshihzong/awesome-reverse-engineer-anything)
+
 A CUPS filter, backends and PPDs for the Matica XID8300 and XID8100 retransfer card printers over
 TCP/IP or a USB cable, written from the printer's protocol and file formats ([`docs/PROTOCOL.md`](docs/PROTOCOL.md)).
 The protocol was reverse engineered with [REA](https://github.com/morluto/rea) and
